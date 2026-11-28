@@ -69,12 +69,19 @@ FROM debian@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f03
 ARG COMMIT_SHA=unknown
 LABEL org.opencontainers.image.revision="${COMMIT_SHA}"
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl nginx openssh-client rsync s6 sshpass libssl3t64 \
+    ca-certificates curl nginx openssh-client rsync s6 sshpass libssl3t64 sudo \
     && rm -rf /var/lib/apt/lists/* /etc/nginx/sites-enabled/default \
     && groupadd -g 1000 dockervault \
     && useradd -u 1000 -g 1000 -m dockervault
 COPY --from=native-builder /src/target/release/dockervault-service /src/target/release/dockervault-recover /usr/local/bin/
 COPY --from=native-builder /src/target/release/dockervault-process-guard /src/target/release/dockervault-archive-worker /usr/local/libexec/
+RUN printf '%s\n' \
+      'Cmnd_Alias DV_OPERATOR_ARCHIVE = /usr/local/libexec/dockervault-archive-worker --operator-mount' \
+      'Defaults!DV_OPERATOR_ARCHIVE !use_pty' \
+      'dockervault ALL=(root) NOPASSWD:NOSETENV: DV_OPERATOR_ARCHIVE' \
+      > /etc/sudoers.d/dockervault-archive-worker \
+    && chmod 0440 /etc/sudoers.d/dockervault-archive-worker \
+    && visudo -c
 COPY --from=native-builder /src/target/release/dockervault-nginx-realip /usr/local/libexec/
 COPY --from=native-rclone /usr/local/bin/rclone /usr/local/bin/rclone
 COPY --from=native-frontend-builder /app/dist /usr/share/nginx/html

@@ -14,7 +14,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use dockervault_core::crypto::{decrypt_private, encrypt_dek, encrypt_stream};
-use dockervault_tools::archive_worker::{Request, archive_private};
+use dockervault_tools::archive_worker::{
+    OPERATOR_MODE, OPERATOR_SOURCE, Request, archive_private, open_operator_source,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -450,8 +452,17 @@ async fn execute(
     let destinations = destinations(state, &plan, remote_archive.clone())
         .await
         .map_err(|_| ())?;
+    let include = parse_filter(plan.include_paths)?;
+    let exclude = parse_filter(plan.exclude_paths)?;
     let request = json!({"version":1,"dest":Path::new("/backups").join(&relative),"sources":[[&layout, &source]],"compress":compress,
-        "include_paths":parse_filter(plan.include_paths)?,"exclude_paths":parse_filter(plan.exclude_paths)?});
+        "include_paths":include,"exclude_paths":exclude});
+    let operator_request = (source_path.as_os_str() == OPERATOR_SOURCE
+        && source == Path::new(OPERATOR_SOURCE))
+    .then(
+        || json!({"version":1,"compress":compress,"include_paths":include,"exclude_paths":exclude}),
+    );
+    let processes = state.probe_processes.clone();
+    let worker_timeout = state.config.tar_worker_limit();
     let mut tx = pool.begin().await.map_err(|_| ())?;
     let update = sqlx::query("UPDATE backups SET status='RUNNING',started_at=strftime('%Y-%m-%d %H:%M:%f000','now'),backup_metadata=json_patch(backup_metadata,?) WHERE id=? AND status='PENDING'")
         .bind(json!({"archive_layout":{"version":1,"kind":"single","root":layout},"native_ephemeral_archive":true,"active_artifacts":std::iter::once(&stored).chain(sidecar.iter()).collect::<Vec<_>>()}).to_string())
@@ -491,13 +502,47 @@ async fn execute(
                 let meta = local::open_or_create_root(&copy_root)?.metadata()?;
                 local_copies.push(LocalCopy { storage_id, root: copy_root, device: meta.dev(), inode: meta.ino(), archive: remote_archive.clone() });
             }
-            let request =
-                Request::parse(&serde_json::to_vec(&request)?).map_err(io::Error::other)?;
+            let mut plain = match operator_request {
+                Some(request) if open_operator_source().is_ok() => {
+                    let output = private_spool(&parent)?;
+                    let mut spec = crate::process::ProcessSpec::new("/usr/bin/sudo", ["-n", "/usr/local/libexec/dockervault-archive-worker", OPERATOR_MODE]);
+                    spec.input = serde_json::to_vec(&request)?;
+                    spec.stdout_file = Some(output.try_clone()?);
+                    spec.pipe_stdout_to_spool = true;
+                    spec.timeout = worker_timeout;
+                    runtime.block_on(async {
+                        if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
+                        tracing::info!(backup_id=id, "Starting operator archive worker");
+                        let work = processes.as_ref().ok_or_else(|| io::Error::other("Archive process owner unavailable"))?
+                            .start(spec).map_err(io::Error::other)?;
+                        let process_cancel = work.cancellation_token();
+                        let settled = work.wait();
+                        tokio::pin!(settled);
+                        let result = tokio::select! {
+                            result = &mut settled => result,
+                            () = job_cancel.cancelled() => { process_cancel.cancel(); settled.await }
+                            () = owner_cancel.cancelled() => { process_cancel.cancel(); settled.await }
+                        }.map_err(io::Error::other)?.map_err(|error| {
+                            tracing::warn!(backup_id=id, "Operator archive worker settled: {error:?}");
+                            io::Error::other(error)
+                        })?;
+                        if !result.status.success() {
+                            return Err(io::Error::other("Operator archive worker failed"));
+                        }
+                        Ok(())
+                    })?;
+                    output
+                }
+                _ => {
+                    let request = Request::parse(&serde_json::to_vec(&request)?).map_err(io::Error::other)?;
+                    archive_private(&request, &fd, &parent, &cancelled)?
+                }
+            };
+            plain.rewind()?;
             let (mut archive, checksum, mut wrapped_file) = if let Some(recipient) = plan.recipient {
-                let (cipher, checksum, key) = prepare_encrypted(&request, &fd, &parent, &recipient, &cancelled)?;
+                let (cipher, checksum, key) = prepare_encrypted(plain, &parent, &recipient, &cancelled)?;
                 (cipher, checksum, Some(key))
             } else {
-                let mut plain = archive_private(&request, &fd, &parent, &cancelled)?;
                 let checksum = hash_hex(&mut plain, &cancelled)?;
                 (plain, checksum, None)
             };
@@ -566,30 +611,29 @@ async fn execute(
         })
 }
 
-fn prepare_encrypted(
-    request: &Request,
-    source: &File,
-    parent: &File,
-    recipient: &str,
-    cancel: &dyn Fn() -> bool,
-) -> io::Result<(File, String, File)> {
+fn private_spool(parent: &File) -> io::Result<File> {
     use nix::{
         fcntl::{OFlag, openat},
         sys::stat::Mode,
     };
-    let spool = || {
-        openat(
-            parent,
-            ".",
-            OFlag::O_TMPFILE | OFlag::O_RDWR | OFlag::O_CLOEXEC,
-            Mode::S_IRUSR | Mode::S_IWUSR,
-        )
-        .map(File::from)
-    };
+    Ok(File::from(openat(
+        parent,
+        ".",
+        OFlag::O_TMPFILE | OFlag::O_RDWR | OFlag::O_CLOEXEC,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )?))
+}
+
+fn prepare_encrypted(
+    mut plain: File,
+    parent: &File,
+    recipient: &str,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<(File, String, File)> {
+    let spool = || private_spool(parent);
     let mut key = zeroize::Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *key).map_err(|_| io::Error::other("Archive key generation failed"))?;
     let wrapped = encrypt_dek(&key[..], recipient).map_err(io::Error::other)?;
-    let mut plain = archive_private(request, source, parent, cancel)?;
     let digest = crate::storage::hash_reader(&mut plain, cancel)?;
     plain.rewind()?;
     let mut cipher = spool()?;

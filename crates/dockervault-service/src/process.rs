@@ -38,6 +38,8 @@ pub struct ProcessSpec {
     pub input: Vec<u8>,
     /// Explicit owned spool descriptor; no in-memory stdout capture when set.
     pub stdout_file: Option<std::fs::File>,
+    /// Keep the child's stdout an anonymous pipe; drain it into the caller's spool.
+    pub pipe_stdout_to_spool: bool,
     pub timeout: Option<Duration>,
     pub discard_output: bool,
     pub allow_relative_program: bool,
@@ -57,6 +59,7 @@ impl ProcessSpec {
             stdout_limit: OUTPUT_LIMIT,
             input: Vec::new(),
             stdout_file: None,
+            pipe_stdout_to_spool: false,
             timeout: None,
             discard_output: false,
             allow_relative_program: false,
@@ -261,6 +264,17 @@ async fn run(
                 .ok_or(ProcessError::InvalidSpec)
         })
         .transpose()?;
+    let (stdout, spool) = if spec.pipe_stdout_to_spool {
+        (
+            Stdio::piped(),
+            Some(spec.stdout_file.ok_or(ProcessError::InvalidSpec)?),
+        )
+    } else {
+        (
+            spec.stdout_file.map_or_else(Stdio::piped, Stdio::from),
+            None,
+        )
+    };
     let mut command = Command::new(parent_guard);
     command
         .arg(std::process::id().to_string())
@@ -271,7 +285,7 @@ async fn run(
         .env("LANG", "C.UTF-8")
         .envs(spec.env)
         .stdin(Stdio::piped())
-        .stdout(spec.stdout_file.map_or_else(Stdio::piped, Stdio::from))
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
@@ -291,13 +305,18 @@ async fn run(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take().expect("configured stderr pipe");
     let mut stdin = child.stdin.take().expect("configured stdin pipe");
-    let stdout = stdout.map(|pipe| {
-        tokio::spawn(read_bounded(
-            pipe,
-            overflow.clone(),
-            spec.discard_output,
-            spec.stdout_limit,
-        ))
+    let stdout = stdout.map(|mut pipe| {
+        let overflow = overflow.clone();
+        tokio::spawn(async move {
+            if let Some(spool) = spool {
+                let mut spool = tokio::fs::File::from_std(spool);
+                tokio::io::copy(&mut pipe, &mut spool).await?;
+                spool.flush().await?;
+                Ok(Vec::new())
+            } else {
+                read_bounded(pipe, overflow, spec.discard_output, spec.stdout_limit).await
+            }
+        })
     });
     let stderr = tokio::spawn(read_bounded(
         stderr,

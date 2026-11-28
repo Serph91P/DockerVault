@@ -1,4 +1,7 @@
-use dockervault_tools::archive_worker::{MAX_REQUEST_BYTES, Report, Request, create_archive};
+use dockervault_tools::archive_worker::{
+    MAX_REQUEST_BYTES, OPERATOR_MODE, OperatorRequest, Report, Request, create_archive,
+    stream_operator_archive,
+};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -12,6 +15,19 @@ use std::{
 
 fn main() {
     let signal = Arc::new(AtomicUsize::new(0));
+    if std::env::args_os().len() == 2
+        && std::env::args_os().nth(1).as_deref() == Some(OPERATOR_MODE.as_ref())
+    {
+        let code = match run_operator(&signal) {
+            Ok(()) => 0,
+            Err(message) => {
+                eprintln!("{message}");
+                let number = signal.load(Ordering::SeqCst);
+                if number == 0 { 1 } else { 128 + number as i32 }
+            }
+        };
+        std::process::exit(code);
+    }
     let result = run(&signal);
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     let code = match result {
@@ -40,6 +56,45 @@ fn run(signal: &Arc<AtomicUsize>) -> Result<Report, &'static str> {
     if std::env::args_os().len() != 1 {
         return Err("Archive worker accepts only its versioned stdin request");
     }
+    own_process(signal)?;
+    let request = Request::parse(&read_request()?)?;
+    if !nix::unistd::geteuid().is_root() {
+        return Err("Archive worker must run through its fixed root policy");
+    }
+    let flags = nix::fcntl::OFlag::O_RDONLY
+        | nix::fcntl::OFlag::O_DIRECTORY
+        | nix::fcntl::OFlag::O_NOFOLLOW
+        | nix::fcntl::OFlag::O_CLOEXEC;
+    let backups = File::from(
+        nix::fcntl::open("/backups", flags, nix::sys::stat::Mode::empty())
+            .map_err(|_| "Cannot open fixed backup directory")?,
+    );
+    create_archive(&request, &backups, &|| signal.load(Ordering::SeqCst) != 0)
+        .map_err(|_| "Archive creation failed or cancelled")
+}
+
+fn run_operator(signal: &Arc<AtomicUsize>) -> Result<(), &'static str> {
+    own_process(signal)?;
+    let request = OperatorRequest::parse(&read_request()?)?;
+    if !nix::unistd::geteuid().is_root() || nix::unistd::getuid().as_raw() != 1000 {
+        return Err("Operator archive requires the fixed service policy");
+    }
+    let stdout = io::stdout();
+    // Linux anonymous pipes have their own filesystem, unlike named FIFOs.
+    const PIPEFS_MAGIC: i64 = 0x5049_5045;
+    let fs = nix::sys::statfs::fstatfs(&stdout).map_err(|_| "Cannot identify operator output")?;
+    if fs.filesystem_type().0 != PIPEFS_MAGIC {
+        return Err("Operator archive output must be an anonymous pipe");
+    }
+    let mut output = io::BufWriter::new(stdout.lock());
+    stream_operator_archive(&request, &mut output, &|| {
+        signal.load(Ordering::SeqCst) != 0
+    })
+    .and_then(|()| output.flush())
+    .map_err(|_| "Operator archive failed or cancelled")
+}
+
+fn own_process(signal: &Arc<AtomicUsize>) -> Result<(), &'static str> {
     if nix::unistd::geteuid().is_root()
         && let Ok(caller) = std::env::var("SUDO_UID")
     {
@@ -61,26 +116,17 @@ fn run(signal: &Arc<AtomicUsize>) -> Result<Report, &'static str> {
         signal_hook::flag::register_usize(number, Arc::clone(signal), number as usize)
             .map_err(|_| "Cannot register archive cancellation")?;
     }
+    Ok(())
+}
+
+fn read_request() -> Result<Vec<u8>, &'static str> {
     let mut input = Vec::new();
     io::stdin()
         .lock()
         .take((MAX_REQUEST_BYTES + 1) as u64)
         .read_to_end(&mut input)
         .map_err(|_| "Cannot read archive request")?;
-    let request = Request::parse(&input)?;
-    if !nix::unistd::geteuid().is_root() {
-        return Err("Archive worker must run through its fixed root policy");
-    }
-    let flags = nix::fcntl::OFlag::O_RDONLY
-        | nix::fcntl::OFlag::O_DIRECTORY
-        | nix::fcntl::OFlag::O_NOFOLLOW
-        | nix::fcntl::OFlag::O_CLOEXEC;
-    let backups = File::from(
-        nix::fcntl::open("/backups", flags, nix::sys::stat::Mode::empty())
-            .map_err(|_| "Cannot open fixed backup directory")?,
-    );
-    create_archive(&request, &backups, &|| signal.load(Ordering::SeqCst) != 0)
-        .map_err(|_| "Archive creation failed or cancelled")
+    Ok(input)
 }
 
 fn write_report(output: &mut impl Write, report: &mut Report) -> io::Result<()> {

@@ -33,3 +33,15 @@ fn malformed_oversized_or_extra_argument_inputs_fail_without_echo_or_external_co
         assert!(!String::from_utf8_lossy(&output.stdout).contains("not JSON"));
     }
 }
+
+#[test]
+fn operator_mode_does_not_emit_a_legacy_report_on_its_archive_stream() {
+    let output = invoke(b"not JSON", &["--operator-mount"]);
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "archive stream must stay empty on rejection"
+    );
+    assert!(!output.stderr.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("not JSON"));
+}

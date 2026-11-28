@@ -11,7 +11,13 @@ sh docker/test-native-candidate.sh dockervault:native-candidate dockervault:nati
 
 The smoke runs with no network other than the container's loopback, no published ports, disposable Docker volumes, and no host mounts. It exercises the normal entrypoint with s6 as PID 1 and the built frontend/nginx configuration. The Rust backend listens on loopback as UID 1000. The test verifies health through nginx, the data/SSH paths, and that a clean stop/start reopens the same SQLite file. A separate network-disabled verifier uses Node SQLite from the browser image to query the disposable database read-only before and after the restart. It checks `SELECT 1` and that migration ledger rows 1–7, including their timestamps, are unchanged. The runtime package receives no test tooling. The smoke also executes the process guard and recovery CLI as UID 1000 and checks the archive worker's rejection of that UID and successful use by an isolated root test process against a synthetic fixture.
 
-The worker is packaged as a root-owned executable, **not** delegated via sudo: its current request allows the caller to supply source prefixes. Mode 0755 alone is not a privilege grant. The production authorization of sources needs a trusted boundary before a service-to-root rule can be qualified. No recovery executable is served at the legacy Python URL. The native recovery CLI's presence and startup are checked here; this does not qualify packaged offline restoration.
+No recovery executable is served at the legacy Python URL.
+
+## Optional operator read-only backup source
+
+The operator may bind a trusted directory read-only at the single container path `/mnt/dockervault-archive-source` and select that exact path in a normal path backup plan. There is no default volume or implied host path. With an absent or writable mount, ordinary unprivileged backup behavior applies. Other paths, including Docker sources and the data and backup volumes, are never authorized for this mode. Do not bind sensitive or untrusted filesystems, or change the mount while jobs are active. Selected nested mounts are rejected rather than traversed.
+
+The native package delegates only the root-owned worker's fixed `--operator-mount` command. The older administrative stdin mode is not delegated. The worker checks the opened source mount independently and accepts only compression and filter options. It streams to a private anonymous pipe; the service alone owns the temporary archive file, encryption, sync and publication. Incomplete output is not published. Excessive hardlink metadata fails the operator job instead of using privileged on-disk scratch. Restore always runs unprivileged and cannot write back to the read-only mount. The hosted package test stops the backup instance before running original-path restore with the same catalog and archives and a fresh writable fixture in a separate instance of the same image.
 
 ## Authenticated encrypted backup and offline recovery
 

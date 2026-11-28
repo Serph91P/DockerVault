@@ -111,6 +111,39 @@ async fn owned_stdout_sink_failure_cannot_be_reported_as_child_success() {
 }
 
 #[tokio::test]
+async fn spooling_can_keep_child_stdout_a_pipe_without_capturing_bytes() {
+    use std::io::{Read, Seek};
+    let path = std::env::temp_dir().join(format!("dv-piped-spool-{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let owner = ProcessOwner::new(1, env!("CARGO_BIN_EXE_dockervault-process-guard")).unwrap();
+    let mut spec = ProcessSpec::new(
+        "/usr/bin/sh",
+        [
+            "-ec",
+            "test -p /proc/self/fd/1; exec /usr/bin/head -c 262144 /dev/zero",
+        ],
+    );
+    spec.stdout_file = Some(file.try_clone().unwrap());
+    spec.pipe_stdout_to_spool = true;
+    let output = owner.start(spec).unwrap().wait().await.unwrap().unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+    file.rewind().unwrap();
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).unwrap();
+    assert_eq!(data, vec![0; 262144]);
+    assert_eq!(owner.active(), 0);
+    owner.shutdown(None).await;
+}
+
+#[tokio::test]
 async fn authorized_path_search_is_explicit_and_external_cancel_handle_still_joins() {
     let owner = ProcessOwner::new(1, env!("CARGO_BIN_EXE_dockervault-process-guard")).unwrap();
     let mut spec = ProcessSpec::new("sleep", ["30"]);

@@ -1,6 +1,7 @@
 //! Versioned input for the fixed privileged archive executable, not an HTTP DTO.
 mod create;
 pub use create::{Report, archive_private, create_archive, create_archive_from_directory};
+pub use create::{open_operator_source, stream_operator_archive};
 use dockervault_core::filters::Filters;
 use serde::Deserialize;
 use serde_json::Value;
@@ -8,6 +9,31 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+pub const OPERATOR_SOURCE: &str = "/mnt/dockervault-archive-source";
+pub const OPERATOR_MODE: &str = "--operator-mount";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorRequest {
+    pub version: u32,
+    pub compress: bool,
+    pub include_paths: Option<Vec<String>>,
+    pub exclude_paths: Option<Vec<String>>,
+}
+
+impl OperatorRequest {
+    pub fn parse(input: &[u8]) -> Result<Self, &'static str> {
+        if input.len() > MAX_REQUEST_BYTES {
+            return Err("Archive worker request is too large");
+        }
+        let request: Self =
+            serde_json::from_slice(input).map_err(|_| "Invalid operator archive request")?;
+        if request.version != 1 {
+            return Err("Unsupported operator archive request version");
+        }
+        Ok(request)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,15 +1,17 @@
-use super::Request;
+use super::{OPERATOR_SOURCE, OperatorRequest, Request};
 use dockervault_core::filters::Filters;
 use nix::{
     dir::Dir,
-    fcntl::{AtFlags, OFlag, open, openat, readlinkat},
+    fcntl::{AtFlags, OFlag, OpenHow, ResolveFlag, open, openat, openat2, readlinkat},
     sys::stat::{Mode, SFlag, fstatat, mkdirat},
     unistd::{UnlinkatFlags, linkat, unlinkat},
 };
 use std::{
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
     fs::File,
     io::{self, Read, Seek, Write},
+    os::fd::AsRawFd,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
@@ -19,7 +21,7 @@ use std::{
 
 /// The unlinked private spool keeps only one skipped path in memory during replay.
 pub struct Report {
-    skipped: File,
+    skipped: Option<File>,
     count: u64,
 }
 
@@ -30,9 +32,12 @@ impl Report {
 
     pub fn skipped_files(&mut self) -> io::Result<impl Iterator<Item = io::Result<PathBuf>> + '_> {
         use std::io::Seek;
-        self.skipped.rewind()?;
         let mut remaining = self.count;
-        let file = &mut self.skipped;
+        let file = self
+            .skipped
+            .as_mut()
+            .ok_or_else(|| invalid("No skipped report spool"))?;
+        file.rewind()?;
         Ok(std::iter::from_fn(move || {
             if remaining == 0 {
                 return None;
@@ -51,8 +56,12 @@ impl Report {
     fn push(&mut self, path: &Path) -> io::Result<()> {
         let bytes = path.as_os_str().as_bytes();
         let length = u32::try_from(bytes.len()).map_err(|_| invalid("Skipped path is too long"))?;
-        self.skipped.write_all(&length.to_be_bytes())?;
-        self.skipped.write_all(bytes)?;
+        let file = self
+            .skipped
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Operator archive contains unreadable files"))?;
+        file.write_all(&length.to_be_bytes())?;
+        file.write_all(bytes)?;
         self.count += 1;
         Ok(())
     }
@@ -133,17 +142,76 @@ pub fn archive_private(
             if links.get().is_none() {
                 let _ = links.set(Stage::new(spool)?);
             }
-            Ok(links.get().expect("link stage initialized"))
+            Ok(links.get().expect("link stage initialized") as &dyn Links)
         },
-        anonymous(spool)?,
+        Some(anonymous(spool)?),
         &mut output,
         cancel,
+        false,
     )?;
     if report.skipped_count() != 0 {
         return Err(io::Error::other("Archive source contains unreadable files"));
     }
     output.rewind()?;
     Ok(output)
+}
+
+/// Return the same opened directory whose mount identity and flags were verified.
+pub fn open_operator_source() -> io::Result<File> {
+    let parent = File::from(open("/mnt", directory_flags(), Mode::empty())?);
+    let leaf = Path::new(OPERATOR_SOURCE)
+        .file_name()
+        .expect("fixed mount name");
+    let source = File::from(openat(&parent, leaf, directory_flags(), Mode::empty())?);
+    if mount_id(&source)? == mount_id(&parent)?
+        || !nix::sys::statvfs::fstatvfs(&source)?
+            .flags()
+            .contains(nix::sys::statvfs::FsFlags::ST_RDONLY)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Operator source is not a read-only mount",
+        ));
+    }
+    Ok(source)
+}
+
+fn mount_id(file: &File) -> io::Result<u64> {
+    std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("mnt_id:")
+                .and_then(|id| id.trim().parse().ok())
+        })
+        .ok_or_else(|| invalid("Missing opened mount identity"))
+}
+
+pub fn stream_operator_archive(
+    request: &OperatorRequest,
+    output: &mut impl Write,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    let source = open_operator_source()?;
+    let path = Path::new(OPERATOR_SOURCE);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("fixed archive root");
+    let filters = Filters::new(
+        request.include_paths.as_deref().unwrap_or_default(),
+        request.exclude_paths.as_deref().unwrap_or_default(),
+    );
+    let links = PrivateLinks::default();
+    pack(
+        request.compress,
+        &[(name, source, path, filters)],
+        &|| Ok(&links as &dyn Links),
+        None,
+        output,
+        cancel,
+        true,
+    )?;
+    Ok(())
 }
 
 fn anonymous(directory: &File) -> io::Result<File> {
@@ -181,10 +249,11 @@ fn write_archive(
     let report = pack(
         request.compress,
         sources,
-        &|| Ok(&stage),
-        stage.file("skipped.report", true)?,
+        &|| Ok(&stage as &dyn Links),
+        Some(stage.file("skipped.report", true)?),
         &mut output,
         cancel,
+        false,
     )?;
     if nix::unistd::geteuid().is_root()
         && let (Ok(uid), Ok(gid)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID"))
@@ -215,13 +284,14 @@ fn write_archive(
     Ok(report)
 }
 
-fn pack<'a>(
+fn pack<'a, W: Write>(
     compress: bool,
     sources: &'a [(&'a str, File, &'a Path, Filters)],
-    links: &'a dyn Fn() -> io::Result<&'a Stage>,
-    skipped: File,
-    output: &mut File,
+    links: &'a dyn Fn() -> io::Result<&'a dyn Links>,
+    skipped: Option<File>,
+    output: &mut W,
     cancel: &'a dyn Fn() -> bool,
+    operator: bool,
 ) -> io::Result<Report> {
     let mut report = Report { skipped, count: 0 };
     if compress {
@@ -240,6 +310,7 @@ fn pack<'a>(
                     links,
                     filters,
                     cancel,
+                    operator,
                 },
                 &mut report,
             )?;
@@ -260,6 +331,7 @@ fn pack<'a>(
                     links,
                     filters,
                     cancel,
+                    operator,
                 },
                 &mut report,
             )?;
@@ -340,6 +412,14 @@ impl Stage {
             Mode::S_IRUSR | Mode::S_IWUSR,
         )?))
     }
+}
+
+trait Links {
+    fn known_link(&self, metadata: &std::fs::Metadata) -> io::Result<Option<PathBuf>>;
+    fn remember_link(&self, metadata: &std::fs::Metadata, path: &Path) -> io::Result<()>;
+}
+
+impl Links for Stage {
     fn known_link(&self, metadata: &std::fs::Metadata) -> io::Result<Option<PathBuf>> {
         if metadata.nlink() < 2 {
             return Ok(None);
@@ -363,6 +443,28 @@ impl Stage {
             )?
             .write_all(path.as_os_str().as_bytes())?;
         }
+        Ok(())
+    }
+}
+#[derive(Default)]
+struct PrivateLinks(RefCell<HashMap<(u64, u64), PathBuf>>);
+
+impl Links for PrivateLinks {
+    fn known_link(&self, metadata: &std::fs::Metadata) -> io::Result<Option<PathBuf>> {
+        Ok(self
+            .0
+            .borrow()
+            .get(&(metadata.dev(), metadata.ino()))
+            .cloned())
+    }
+
+    fn remember_link(&self, metadata: &std::fs::Metadata, path: &Path) -> io::Result<()> {
+        let mut links = self.0.borrow_mut();
+        // No persistent privileged scratch survives a forced stop. Bound memory instead.
+        if links.len() >= 16_384 || path.as_os_str().len() > 4096 {
+            return Err(invalid("Operator hardlink index capacity exceeded"));
+        }
+        links.insert((metadata.dev(), metadata.ino()), path.to_owned());
         Ok(())
     }
 }
@@ -395,9 +497,28 @@ impl Read for CancelReader<'_> {
 }
 
 struct WalkOptions<'a> {
-    links: &'a dyn Fn() -> io::Result<&'a Stage>,
+    links: &'a dyn Fn() -> io::Result<&'a dyn Links>,
     filters: &'a Filters,
     cancel: &'a dyn Fn() -> bool,
+    operator: bool,
+}
+
+fn open_member(
+    directory: &File,
+    name: &std::ffi::CStr,
+    flags: OFlag,
+    operator: bool,
+) -> io::Result<File> {
+    if operator {
+        let how = OpenHow::new().flags(flags).resolve(
+            ResolveFlag::RESOLVE_NO_XDEV
+                | ResolveFlag::RESOLVE_NO_SYMLINKS
+                | ResolveFlag::RESOLVE_BENEATH,
+        );
+        Ok(File::from(openat2(directory, name, how)?))
+    } else {
+        Ok(File::from(openat(directory, name, flags, Mode::empty())?))
+    }
 }
 fn walk<W: Write>(
     archive: &mut tar::Builder<W>,
@@ -445,10 +566,10 @@ fn walk<W: Write>(
             if !filters.traverses_bytes(filter_path) {
                 continue;
             }
-            match openat(directory, name, directory_flags(), Mode::empty()) {
+            match open_member(directory, name, directory_flags(), options.operator) {
                 Ok(fd) => walk(
                     archive,
-                    &File::from(fd),
+                    &fd,
                     &original,
                     &archive_path,
                     &relative,
@@ -478,13 +599,28 @@ fn walk<W: Write>(
                     io::empty(),
                 )?;
             } else if kind == SFlag::S_IFREG.bits() {
-                let mut file = match openat(
-                    directory,
-                    name,
-                    OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-                    Mode::empty(),
-                ) {
-                    Ok(fd) => File::from(fd),
+                let flags =
+                    OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+                let opened = if options.operator {
+                    // Inspect the pinned inode before opening it for I/O (never open device data).
+                    open_member(directory, name, OFlag::O_PATH | OFlag::O_CLOEXEC, true).and_then(
+                        |pinned| {
+                            if !pinned.metadata()?.is_file() {
+                                return Err(invalid("Not a regular archive member"));
+                            }
+                            let proc_fd = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+                            Ok(File::from(open(
+                                proc_fd.as_str(),
+                                flags - OFlag::O_NOFOLLOW,
+                                Mode::empty(),
+                            )?))
+                        },
+                    )
+                } else {
+                    open_member(directory, name, flags, false)
+                };
+                let mut file = match opened {
+                    Ok(fd) => fd,
                     Err(_) => {
                         report.push(&original)?;
                         continue;
